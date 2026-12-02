@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Enrollment Map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/globe.gl@2.46.2/dist/globe.gl.min.js"></script>
+  <style>
+    :root { --ink:#1f2937; --muted:#6b7280; --line:#e5e7eb; --brand:#08519c; }
+    * { box-sizing: border-box; }
+    body { margin:0; height:100vh; display:flex; flex-direction:column; color:var(--ink);
+           font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+
+    header { display:flex; align-items:center; gap:28px; padding:10px 20px; background:var(--brand); color:#fff; flex-wrap:wrap; }
+    header h1 { margin:0; font-size:18px; font-weight:600; }
+    .stat { line-height:1.2; }
+    .stat small { display:block; opacity:.8; font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
+    .stat b { font-size:18px; }
+    .controls { margin-left:auto; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    .controls select, .controls input[type=text] { padding:6px 8px; border:0; border-radius:4px; font-size:13px; }
+    .controls select:disabled { opacity:.5; }
+    #spinWrap { font-size:13px; display:none; align-items:center; gap:4px; cursor:pointer; }
+
+    #content { flex:1; display:flex; min-height:0; }
+    #stage { flex:1; position:relative; min-width:0; }
+    #map, #globe { position:absolute; inset:0; }
+    #map { background:#dbe9f4; }
+    #globe { display:none; background:#0b1d33; cursor:grab; }
+    #panel { width:340px; padding:16px; overflow-y:auto; border-left:1px solid var(--line); }
+    #panel h3 { margin:0 0 6px; }
+    .hint { color:var(--muted); font-size:13px; margin:0 0 10px; }
+
+    table { width:100%; border-collapse:collapse; }
+    td, th { padding:6px 4px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
+    td.num { text-align:right; white-space:nowrap; }
+    tr.click { cursor:pointer; }
+    tr.click:hover { background:#f3f7fb; }
+    tr.sel { background:#eef5fc; }
+    .bar { background:#3182bd; height:8px; border-radius:2px; margin-top:3px; margin-left:auto; }
+
+    .kpis { display:flex; gap:8px; margin:8px 0 14px; }
+    .kpis div { flex:1; border:1px solid var(--line); border-radius:6px; padding:8px; }
+    .kpis small { display:block; color:var(--muted); font-size:11px; }
+    .kpis b { font-size:18px; }
+    .up { color:#1a9850; } .down { color:#d73027; }
+    button.link { background:none; border:0; color:var(--brand); cursor:pointer; padding:0; font-size:13px; margin-bottom:8px; }
+
+    /* Legend is a plain overlay so it works over both the flat map and the globe */
+    #legend { position:absolute; left:12px; bottom:22px; z-index:1000; background:rgba(255,255,255,.95); padding:8px 10px;
+              line-height:18px; border-radius:6px; font-size:12px; box-shadow:0 1px 4px rgba(0,0,0,.25); color:var(--ink); }
+    #legend i { width:14px; height:14px; float:left; margin-right:6px; margin-top:2px; border:1px solid #ccc; }
+
+    /* Flat-map country labels: white halo keeps text readable on light and dark shading */
+    .clabel { pointer-events:none; }
+    .clabel span { position:absolute; transform:translate(-50%,-50%); white-space:nowrap; text-align:center;
+                   line-height:1.15; font-weight:600; color:#111; pointer-events:none;
+                   text-shadow:0 0 3px #fff, 0 0 3px #fff, 0 0 2px #fff; }
+    .clabel b { font-weight:700; }
+
+    .gtip { padding:4px 6px; font-size:13px; line-height:1.3; }
+
+    @media (max-width: 800px) {
+      #content { flex-direction:column; }
+      #panel { width:100%; height:40%; border-left:0; border-top:1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Student Enrollment</h1>
+    <div class="stat"><small>Showing</small><b id="hBlock">–</b></div>
+    <div class="stat"><small id="hTotalLabel">Total enrolled</small><b id="hTotal">–</b></div>
+    <div class="stat"><small>Countries</small><b id="hCount">–</b></div>
+    <div class="controls">
+      <input id="search" type="text" list="countryList" placeholder="Search country…" />
+      <datalist id="countryList"></datalist>
+      <select id="projSelect">
+        <option value="map">Flat map</option>
+        <option value="globe">Globe</option>
+      </select>
+      <label id="spinWrap"><input type="checkbox" id="spin" /> Spin</label>
+      <select id="labelSelect">
+        <option value="names">Labels: names</option>
+        <option value="values">Labels: names + numbers</option>
+        <option value="off">Labels: off</option>
+      </select>
+      <select id="viewSelect">
+        <option value="block">Enrollment in a block</option>
+        <option value="change">Change vs previous block</option>
+        <option value="avg">Average per block</option>
+      </select>
+      <select id="blockSelect"></select>
+    </div>
+  </header>
+  <div id="content">
+    <div id="stage">
+      <div id="map"></div>
+      <div id="globe"></div>
+      <div id="legend"></div>
+    </div>
+    <div id="panel"><h3>Loading…</h3></div>
+  </div>
+
+<script>
+const $ = id => document.getElementById(id);
+const GEO_URL = 'https://raw.githubusercontent.com/datasets/geo-countries/master/data/countries.geojson';
+
+// Flat map that can't be panned off the world
+const map = L.map('map', {
+  minZoom: 2, maxBounds: [[-60, -180], [85, 180]], maxBoundsViscosity: 1, worldCopyJump: false
+}).setView([25, 10], 2);
+
+// ---- State ----
+let blocks = [], byIso = {}, names = {}, layers = {}, geoLayer, selectedIso = null;
+let labelInfo = [], labelGroup, geoFeatures = [];
+let projection = 'map', globe = null, hoverIso = null, lastLabelKey = '', labelTimer;
+
+// ---- Colors ----
+const BLUES = ['#deebf7', '#c6dbef', '#9ecae1', '#6baed6', '#3182bd', '#08519c'];
+const CUTS = [1, 11, 51, 251, 1001, 5001];
+const LABELS = ['1–10', '11–50', '51–250', '251–1,000', '1,001–5,000', '5,001+'];
+const CH_COLORS = ['#d73027', '#fc8d59', '#ffffbf', '#91cf60', '#1a9850'];
+const CH_LABELS = ['Down more than 25%', 'Down 5–25%', 'Within ±5%', 'Up 5–25%', 'Up more than 25%'];
+const NONE = '#f1f1f1';
+
+// Shorter names so labels fit inside countries
+const SHORT = {
+  'United States of America': 'United States', 'Democratic Republic of the Congo': 'DR Congo',
+  'Republic of the Congo': 'Congo', 'Central African Republic': 'Central African Rep.',
+  'United Arab Emirates': 'UAE', 'Bosnia and Herzegovina': 'Bosnia & Herz.',
+  'Dominican Republic': 'Dominican Rep.', 'United Republic of Tanzania': 'Tanzania',
+  'Russian Federation': 'Russia'
+};
+
+// ---- Helpers ----
+const nameFix = { 'France': 'FRA', 'Norway': 'NOR' };
+const nameOf = p => p['name'] ?? p['ADMIN'] ?? p['NAME'];
+function isoOf(p) {
+  let c = p['ISO3166-1-Alpha-3'] ?? p['ISO_A3'] ?? p['ADM0_A3'];
+  if (!c || c === '-99') c = nameFix[nameOf(p)] ?? p['ADM0_A3'] ?? c;
+  return c;
+}
+const fmtDate = d => new Date(d + 'T00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const mode = () => $('viewSelect').value;
+const curBlock = () => blocks.find(b => String(b.id) === $('blockSelect').value);
+const prevBlock = () => { const i = blocks.indexOf(curBlock()); return i > 0 ? blocks[i - 1] : null; };
+const fmtNum = n => Math.round(n).toLocaleString();
+const fmtPct = p => (p > 0 ? '+' : '') + p.toFixed(1) + '%';
+const fmt = v => mode() === 'change' ? fmtPct(v) : fmtNum(v);
+
+// The number shown for a country in the current view (null = no data / no comparison)
+function valueFor(iso) {
+  const d = byIso[iso]; if (!d) return null;
+  const m = mode();
+  if (m === 'avg') { const v = Object.values(d); return v.reduce((a, b) => a + b, 0) / v.length; }
+  const cur = curBlock(); if (!cur) return null;
+  const c = d[cur.id] ?? null;
+  if (m === 'block') return c;
+  const prev = prevBlock(); if (!prev) return null;
+  const p = d[prev.id];
+  if (c == null || p == null || p === 0) return null;
+  return (c - p) / p * 100;
+}
+
+function colorFor(v) {
+  if (v == null) return NONE;
+  if (mode() === 'change')
+    return v < -25 ? CH_COLORS[0] : v < -5 ? CH_COLORS[1] : v <= 5 ? CH_COLORS[2] : v <= 25 ? CH_COLORS[3] : CH_COLORS[4];
+  const r = Math.round(v); if (r < 1) return NONE;
+  let i = 0; while (i + 1 < CUTS.length && r >= CUTS[i + 1]) i++;
+  return BLUES[i];
+}
+
+function tipText(iso) {
+  const v = valueFor(iso);
+  return v == null ? (mode() === 'change' ? 'no comparison' : 'no data') : fmt(v) + (mode() === 'avg' ? ' avg per block' : '');
+}
+
+const isoColor = iso => colorFor(valueFor(iso));
+const styleFeature = f => ({ fillColor: isoColor(isoOf(f.properties)), fillOpacity: 0.9, color: '#fff', weight: 0.7 });
+
+// Dark text on light fills, white text on dark fills
+function textColor(hex) {
+  const n = parseInt(hex.slice(1), 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#111' : '#fff';
+}
+
+// Bounding box of a country's largest landmass, so labels for countries with
+// distant islands (USA, France, etc.) sit on the main body.
+function mainBounds(geom) {
+  const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.coordinates;
+  let best = null, bestArea = -1;
+  for (const poly of polys) {
+    let minX = 180, maxX = -180, minY = 90, maxY = -90;
+    for (const [x, y] of poly[0]) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    const area = (maxX - minX) * (maxY - minY);
+    if (area > bestArea) { bestArea = area; best = [[minY, minX], [maxY, maxX]]; }
+  }
+  return { bounds: L.latLngBounds(best), area: bestArea };
+}
+
+// ---- Flat-map labels (zoom-aware) ----
+// Font size scales with the country's size on screen, labels too small to read are
+// skipped, and overlapping labels are dropped (largest countries win).
+function updateMapLabels() {
+  if (!labelGroup) return;
+  labelGroup.clearLayers();
+  const m = $('labelSelect').value;
+  if (m === 'off') return;
+  const placed = [];
+  for (const info of labelInfo) {                       // sorted largest first
+    const sw = map.latLngToContainerPoint(info.bounds.getSouthWest());
+    const ne = map.latLngToContainerPoint(info.bounds.getNorthEast());
+    const w = Math.abs(ne.x - sw.x), h = Math.abs(sw.y - ne.y);
+    const text = SHORT[info.name] ?? info.name;
+    const fs = Math.min(14, (w * 0.9) / (text.length * 0.55), h / 1.6);
+    if (fs < 8) continue;                               // too small to read at this zoom
+
+    const v = (m === 'values' && blocks.length) ? valueFor(info.iso) : null;
+    const showVal = v != null && fs >= 9 && h > fs * 3.2;
+    const c = map.latLngToContainerPoint(info.bounds.getCenter());
+    const tw = text.length * fs * 0.55, th = fs * 1.25 * (showVal ? 2 : 1);
+    const rect = [c.x - tw / 2, c.y - th / 2, c.x + tw / 2, c.y + th / 2];
+    if (placed.some(r => rect[0] < r[2] && rect[2] > r[0] && rect[1] < r[3] && rect[3] > r[1])) continue;
+    placed.push(rect);
+
+    labelGroup.addLayer(L.marker(info.bounds.getCenter(), {
+      interactive: false, keyboard: false,
+      icon: L.divIcon({
+        className: 'clabel', iconSize: [0, 0],
+        html: `<span style="font-size:${fs.toFixed(1)}px">${text}${showVal ? `<br><b>${fmt(v)}</b>` : ''}</span>`
+      })
+    }));
+  }
+}
+
+// ---- Globe ----
+function globeAltitudeFn() {
+  return f => {
+    const iso = isoOf(f.properties);
+    return iso === hoverIso ? 0.02 : iso === selectedIso ? 0.014 : 0.008;
+  };
+}
+
+function initGlobe() {
+  const el = $('globe');
+  globe = Globe()(el)
+    .backgroundColor('#0b1d33')
+    .showAtmosphere(true).atmosphereColor('#9ec5ee').atmosphereAltitude(0.16)
+    .polygonsData(geoFeatures)
+    .polygonCapColor(f => isoColor(isoOf(f.properties)))
+    .polygonSideColor(() => 'rgba(90,110,140,0.35)')
+    .polygonStrokeColor(() => 'rgba(255,255,255,0.7)')
+    .polygonAltitude(globeAltitudeFn())
+    .polygonsTransitionDuration(150)
+    .polygonLabel(f => `<div class="gtip"><b>${nameOf(f.properties)}</b><br>${tipText(isoOf(f.properties))}</div>`)
+    .onPolygonHover(f => {
+      hoverIso = f ? isoOf(f.properties) : null;
+      globe.polygonAltitude(globeAltitudeFn());
+      el.style.cursor = f ? 'pointer' : 'grab';
+    })
+    .onPolygonClick((f, ev, c) => {
+      showCountry(isoOf(f.properties));
+      globe.pointOfView({ lat: c.lat, lng: c.lng }, 700);   // rotate to the click, keep the zoom level
+    })
+    .labelLat('lat').labelLng('lng').labelText('text').labelSize('size')
+    .labelIncludeDot(false).labelAltitude(0.025).labelResolution(3).labelsTransitionDuration(0)
+    .labelColor(d => textColor(isoColor(d.iso)))
+    .onZoom(() => { clearTimeout(labelTimer); labelTimer = setTimeout(() => updateGlobeLabels(false), 180); });
+
+  const mat = globe.globeMaterial();
+  mat.color.set('#1f4e79'); mat.emissive.set('#0a2a4a'); mat.emissiveIntensity = 0.6;
+  const ctl = globe.controls();
+  ctl.autoRotate = $('spin').checked; ctl.autoRotateSpeed = 0.6;
+  globe.pointOfView({ lat: 15, lng: 0, altitude: 2.4 });
+  sizeGlobe();
+}
+
+function sizeGlobe() {
+  if (!globe || projection !== 'globe') return;
+  const r = $('stage').getBoundingClientRect();
+  globe.width(r.width).height(r.height);
+}
+new ResizeObserver(() => { sizeGlobe(); map.invalidateSize(); }).observe($('stage'));
+
+// Re-evaluate colors / label colors after the data view changes
+function refreshGlobe() {
+  if (!globe) return;
+  globe.polygonCapColor(f => isoColor(isoOf(f.properties)));
+  globe.polygonAltitude(globeAltitudeFn());
+  globe.labelColor(d => textColor(isoColor(d.iso)));
+  updateGlobeLabels(true);
+}
+
+// Which labels to show at the current zoom. Text size is in degrees of the globe's
+// surface, so it grows naturally as you zoom; small countries appear when zoomed in.
+function globeLabelList(altitude) {
+  const m = $('labelSelect').value;
+  if (m === 'off') return [];
+  const minDeg = 1.3 * altitude, maxDeg = 5.5 * altitude;
+  const placed = [], out = [];
+  for (const info of labelInfo) {                       // largest first
+    const ctr = info.bounds.getCenter();
+    const k = Math.cos(ctr.lat * Math.PI / 180);
+    const wDeg = (info.bounds.getEast() - info.bounds.getWest()) * k;
+    const hDeg = info.bounds.getNorth() - info.bounds.getSouth();
+    const base = SHORT[info.name] ?? info.name;
+    const v = (m === 'values' && blocks.length) ? valueFor(info.iso) : null;
+    const fit = t => Math.min(maxDeg, (wDeg * 0.9) / (t.length * 0.55), hDeg / 1.6);
+    let text = v != null ? `${base} · ${fmt(v)}` : base, size = fit(text);
+    if (size < minDeg && v != null) { text = base; size = fit(text); }   // fall back to name only
+    if (size < minDeg) continue;
+
+    const cx = ctr.lng * k, cy = ctr.lat, tw = text.length * size * 0.55, th = size * 1.25;
+    const rect = [cx - tw / 2, cy - th / 2, cx + tw / 2, cy + th / 2];
+    if (placed.some(r => rect[0] < r[2] && rect[2] > r[0] && rect[1] < r[3] && rect[3] > r[1])) continue;
+    placed.push(rect);
+    out.push({ iso: info.iso, lat: ctr.lat, lng: ctr.lng, text, size });
+  }
+  return out;
+}
+
+function updateGlobeLabels(force) {
+  if (!globe) return;
+  const alt = Math.max(0.05, globe.pointOfView().altitude);
+  const list = globeLabelList(alt);
+  const key = $('labelSelect').value + '|' + list.map(l => l.iso + l.text + l.size.toFixed(2)).join(',');
+  if (!force && key === lastLabelKey) return;
+  lastLabelKey = key;
+  globe.labelsData(list);
+}
+
+// ---- Labels dispatcher ----
+function updateLabels() { projection === 'globe' ? updateGlobeLabels(true) : updateMapLabels(); }
+
+// ---- Switch between flat map and globe ----
+function setProjection(p) {
+  if (p === 'globe' && typeof Globe === 'undefined') {
+    alert('The globe library could not be loaded (check your internet connection or network restrictions).');
+    $('projSelect').value = 'map'; return;
+  }
+  projection = p;
+  $('map').style.display = p === 'map' ? 'block' : 'none';
+  $('globe').style.display = p === 'globe' ? 'block' : 'none';
+  $('spinWrap').style.display = p === 'globe' ? 'flex' : 'none';
+  if (p === 'globe') {
+    if (!globe) { try { initGlobe(); } catch (e) { projection = 'map'; $('projSelect').value = 'map'; setProjection('map'); alert('The globe needs WebGL, which this browser could not start.'); return; } }
+    sizeGlobe();
+    refreshGlobe();
+    if (selectedIso && layers[selectedIso]) {
+      const c = labelInfo.find(i => i.iso === selectedIso)?.bounds.getCenter();
+      if (c) globe.pointOfView({ lat: c.lat, lng: c.lng }, 600);
+    }
+  } else {
+    map.invalidateSize();
+    geoLayer.setStyle(styleFeature);
+    updateMapLabels();
+  }
+}
+
+// ---- Legend ----
+function drawLegend() {
+  const change = mode() === 'change';
+  const items = change
+    ? CH_COLORS.map((c, i) => [c, CH_LABELS[i]]).concat([[NONE, 'No comparison']])
+    : BLUES.map((c, i) => [c, LABELS[i]]).concat([[NONE, '0 or no data']]);
+  const title = { block: 'Students enrolled', change: 'Change vs previous block', avg: 'Average per block' }[mode()];
+  $('legend').innerHTML = `<b>${title}</b><br>` + items.map(([c, l]) => `<i style="background:${c}"></i>${l}<br>`).join('');
+}
+
+// ---- Header ----
+function updateHeader() {
+  const m = mode(), cur = curBlock(), prev = prevBlock();
+  const isos = Object.keys(byIso);
+  let total;
+  if (m === 'avg') {
+    $('hBlock').textContent = `All ${blocks.length} blocks`;
+    $('hTotalLabel').textContent = 'Total (avg per block)';
+    total = fmtNum(isos.reduce((s, i) => s + (valueFor(i) ?? 0), 0));
+  } else if (m === 'block') {
+    $('hBlock').textContent = `${cur.name} · ${fmtDate(cur.start)} – ${fmtDate(cur.end)}`;
+    $('hTotalLabel').textContent = 'Total enrolled';
+    total = fmtNum(isos.reduce((s, i) => s + (byIso[i][cur.id] ?? 0), 0));
+  } else {
+    $('hBlock').textContent = prev ? `${cur.name} vs ${prev.name}` : `${cur.name} (no earlier block)`;
+    $('hTotalLabel').textContent = 'Total change';
+    const c = isos.reduce((s, i) => s + (byIso[i][cur.id] ?? 0), 0);
+    const p = prev ? isos.reduce((s, i) => s + (byIso[i][prev.id] ?? 0), 0) : 0;
+    total = p ? fmtPct((c - p) / p * 100) : '–';
+  }
+  $('hTotal').textContent = total;
+  $('hCount').textContent = isos.filter(i => { const v = valueFor(i); return v != null && (m === 'change' || Math.round(v) > 0); }).length;
+}
+
+// ---- Side panel ----
+function showTop10() {
+  selectedIso = null;
+  const m = mode();
+  const rows = Object.keys(byIso).map(iso => ({ iso, v: valueFor(iso) })).filter(r => r.v != null)
+    .sort((a, b) => b.v - a.v).slice(0, 10);
+  const title = { block: 'Top 10 countries', change: 'Fastest growing (top 10)', avg: 'Top 10 by average' }[m];
+  const note = m === 'change' ? 'Percent changes for small countries can swing widely. ' : '';
+  $('panel').innerHTML = `<h3>${title}</h3><p class="hint">${note}Click a country on the map or a row below.</p><table>` +
+    rows.map((r, i) => `<tr class="click" data-iso="${r.iso}"><td>${i + 1}</td><td>${names[r.iso] ?? r.iso}</td><td class="num">${fmt(r.v)}</td></tr>`).join('') +
+    '</table>';
+  $('panel').querySelectorAll('tr.click').forEach(tr => tr.onclick = () => focusCountry(tr.dataset.iso));
+  if (globe) globe.polygonAltitude(globeAltitudeFn());
+}
+
+function showCountry(iso) {
+  selectedIso = iso;
+  if (globe) globe.polygonAltitude(globeAltitudeFn());
+  const name = names[iso] ?? iso, d = byIso[iso], panel = $('panel');
+  const back = '<button class="link" id="back">← Back to top 10</button>';
+  if (!d) {
+    panel.innerHTML = `${back}<h3>${name}</h3><p>No enrollment data.</p>`;
+    $('back').onclick = showTop10; return;
+  }
+  const cur = curBlock(), prev = prevBlock();
+  const c = d[cur.id] ?? null, p = prev ? (d[prev.id] ?? null) : null;
+  const pct = (c != null && p) ? (c - p) / p * 100 : null;
+  const ranked = Object.keys(byIso).map(i => [i, byIso[i][cur.id] ?? 0]).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);
+  const idx = ranked.findIndex(x => x[0] === iso);
+  const max = Math.max(1, ...blocks.map(b => d[b.id] ?? 0));
+  const rowsHtml = blocks.map(b => {
+    const v = d[b.id];
+    return `<tr class="${b.id === cur.id ? 'sel' : ''}">
+      <td><b>${b.name}</b><br><small>${fmtDate(b.start)} – ${fmtDate(b.end)}</small></td>
+      <td class="num">${v == null ? '–' : v.toLocaleString() + `<div class="bar" style="width:${v / max * 100}%"></div>`}</td></tr>`;
+  }).join('');
+  panel.innerHTML = `${back}<h3>${name}</h3>
+    <div class="kpis">
+      <div><small>${cur.name}</small><b>${c == null ? '–' : c.toLocaleString()}</b></div>
+      <div><small>vs previous</small><b class="${pct == null ? '' : pct >= 0 ? 'up' : 'down'}">${pct == null ? '–' : fmtPct(pct)}</b></div>
+      <div><small>Rank of ${ranked.length}</small><b>${idx >= 0 ? '#' + (idx + 1) : '–'}</b></div>
+    </div>
+    <table><tr><th>Block</th><th style="text-align:right">Enrolled</th></tr>${rowsHtml}</table>`;
+  $('back').onclick = showTop10;
+}
+
+function focusCountry(iso) {
+  const info = labelInfo.find(i => i.iso === iso);
+  if (projection === 'globe' && globe && info) {
+    const b = info.bounds, c = b.getCenter();
+    const span = Math.max((b.getEast() - b.getWest()) * Math.cos(c.lat * Math.PI / 180), b.getNorth() - b.getSouth());
+    globe.pointOfView({ lat: c.lat, lng: c.lng, altitude: Math.min(2.2, Math.max(0.35, span / 45)) }, 900);
+    setTimeout(() => updateGlobeLabels(false), 1000);
+  } else if (layers[iso]) {
+    map.fitBounds(layers[iso].getBounds(), { maxZoom: 5, padding: [40, 40] });
+  }
+  showCountry(iso);
+}
+
+// ---- Refresh everything after a control changes ----
+function refresh() {
+  if (!blocks.length) return;
+  $('blockSelect').disabled = mode() === 'avg';
+  geoLayer.setStyle(styleFeature);
+  drawLegend();
+  updateHeader();
+  refreshGlobe();
+  if (projection === 'map') updateMapLabels();
+  selectedIso ? showCountry(selectedIso) : showTop10();
+}
+
+// ---- Startup ----
+// Locally the app serves /api/data; on a static host (GitHub Pages) it falls back to data.json
+async function loadData() {
+  try {
+    const r = await fetch('/api/data');
+    if (r.ok && (r.headers.get('content-type') || '').includes('json')) return await r.json();
+  } catch (e) { /* no server: use the static file */ }
+  const r = await fetch('data.json');
+  if (!r.ok) throw new Error('data.json not found');
+  return r.json();
+}
+
+(async () => {
+  const [data, geo] = await Promise.all([
+    loadData(),
+    fetch(GEO_URL).then(r => r.json())
+  ]);
+  blocks = data.blocks;
+  data.rows.forEach(r => { (byIso[r.iso] ??= {})[r.blockId] = r.count; });
+
+  geoFeatures = geo.features.filter(f => nameOf(f.properties) !== 'Antarctica' && isoOf(f.properties) !== 'ATA');
+
+  geoLayer = L.geoJSON({ type: 'FeatureCollection', features: geoFeatures }, {
+    style: styleFeature,
+    onEachFeature: (f, layer) => {
+      const iso = isoOf(f.properties), name = nameOf(f.properties);
+      names[iso] = name; layers[iso] = layer;
+      const mb = mainBounds(f.geometry);
+      labelInfo.push({ iso, name, bounds: mb.bounds, area: mb.area });
+      layer.bindTooltip(() => `${name}: ${tipText(iso)}`, { sticky: true });
+      layer.on({
+        mouseover: () => { layer.setStyle({ weight: 2, color: '#333' }); layer.bringToFront(); },
+        mouseout: () => geoLayer.resetStyle(layer),
+        click: () => showCountry(iso)
+      });
+    }
+  }).addTo(map);
+
+  // Labels: largest countries first so they win any overlap
+  labelInfo.sort((a, b) => b.area - a.area);
+  labelGroup = L.layerGroup().addTo(map);
+  map.on('zoomend', () => { if (projection === 'map') updateMapLabels(); });
+  $('labelSelect').onchange = updateLabels;
+  $('projSelect').onchange = e => setProjection(e.target.value);
+  $('spin').onchange = e => { if (globe) globe.controls().autoRotate = e.target.checked; };
+  updateMapLabels();
+
+  $('countryList').innerHTML = [...new Set(Object.values(names))].sort().map(n => `<option value="${n}">`).join('');
+
+  if (!blocks.length) {
+    $('panel').innerHTML = '<h3>No data yet</h3><p>Load a block on the <a href="/admin.html">admin page</a>.</p>';
+    return;
+  }
+  $('blockSelect').innerHTML = blocks.map(b => `<option value="${b.id}">${b.name} (${fmtDate(b.start)})</option>`).join('');
+  $('blockSelect').value = blocks[blocks.length - 1].id;   // open on the latest block
+  $('blockSelect').onchange = refresh;
+  $('viewSelect').onchange = refresh;
+  $('search').addEventListener('change', e => {
+    const q = e.target.value.trim().toLowerCase();
+    const iso = Object.keys(names).find(k => names[k].toLowerCase() === q);
+    if (iso) { focusCountry(iso); e.target.value = ''; }
+  });
+  refresh();
+})();
+</script>
+</body>
+</html>
